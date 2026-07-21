@@ -20,6 +20,37 @@ test("readRemoteManifest: a 404 is treated as an empty snapshot", async () => {
   assert.deepEqual(result, { ok: true, snapshot: { files: [] }, firstSync: true });
 });
 
+test("readRemoteManifest: a missing manifest in a populated bucket is refused", async () => {
+  const { storage } = fakeStorage();
+  storage.listObjects = async () => ({
+    ok: true,
+    status: "ok",
+    message: "",
+    objects: [{ key: "a.md", size: 5, lastModified: "2026-07-22T00:00:00.000Z" }],
+  });
+
+  const result = await readRemoteManifest(storage);
+
+  assert.deepEqual(result, {
+    ok: false,
+    message: "remote manifest is missing but bucket is not empty",
+  });
+});
+
+test("readRemoteManifest: a failed first-sync bucket listing is reported", async () => {
+  const { storage } = fakeStorage();
+  storage.listObjects = async () => ({
+    ok: false,
+    status: "server",
+    message: "Storage rejected the list (500)",
+    objects: [],
+  });
+
+  const result = await readRemoteManifest(storage);
+
+  assert.deepEqual(result, { ok: false, message: "Storage rejected the list (500)" });
+});
+
 test("readRemoteManifest: valid JSON is parsed into a snapshot, with the manifest's etag", async () => {
   const want: Snapshot = snapshot(file("a.md", "h1"));
   const { storage } = fakeStorage({ [MANIFEST_KEY]: JSON.stringify(want) });

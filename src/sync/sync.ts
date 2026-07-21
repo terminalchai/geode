@@ -42,11 +42,11 @@ export function adoptLiveStats(manifest: Snapshot, live: Snapshot): Snapshot {
   return { files };
 }
 
-// readRemoteManifest fetches and parses the remote manifest. A confirmed 404 means no manifest
-// has ever been written, the safe assumption for a first sync against an empty bucket, so that's
-// treated as an empty snapshot flagged firstSync. Any other failure (network, auth, a real 5xx)
-// is reported as an error rather than ever guessed at as "remote is empty" — getting that guess
-// wrong would look exactly like every previously known remote file had just been deleted.
+// readRemoteManifest fetches and parses the remote manifest. A confirmed 404 followed by an empty
+// bucket means no manifest has ever been written, so that's treated as an empty snapshot flagged
+// firstSync. A non-empty bucket or any other failure (network, auth, a real 5xx) is reported as an
+// error rather than ever guessed at as "remote is empty" — getting that guess wrong would look
+// exactly like every previously known remote file had just been deleted.
 //
 // firstSync distinguishes "no manifest has ever been written" from "a manifest exists and is
 // genuinely empty": syncOnce must ignore the local ancestor in the former (nothing has ever been
@@ -88,6 +88,14 @@ export async function readRemoteManifest(
   // TODO(#41): GetResult conflates 404 with every other failure; swap this for a real status
   // once that's fixed, rather than sniffing the message text for a status code.
   if (fetched.message.includes("(404)")) {
+    const listed = await storage.listObjects();
+    if (!listed.ok) {
+      return { ok: false, message: listed.message };
+    }
+    if (listed.objects.length > 0) {
+      return { ok: false, message: "remote manifest is missing but bucket is not empty" };
+    }
+
     return { ok: true, snapshot: { files: [] }, firstSync: true };
   }
   return { ok: false, message: fetched.message };
