@@ -292,14 +292,53 @@ test("createObsidianLocalWriter: discarding a staged write twice is not an error
 function fakeDeleteAdapter(
   trashSystemAvailable: boolean,
   seed: Record<string, string> = {},
-): { adapter: DataAdapter; files: Map<string, string>; ops: string[] } {
+): {
+  adapter: DataAdapter;
+  files: Map<string, string>;
+  folders: Set<string>;
+  ops: string[];
+} {
   const files = new Map<string, string>(Object.entries(seed));
+  const folders = new Set<string>();
   const ops: string[] = [];
+  for (const path of files.keys()) {
+    let current = path;
+    let slash = current.lastIndexOf("/");
+    while (slash !== -1) {
+      current = current.slice(0, slash);
+      folders.add(current);
+      slash = current.lastIndexOf("/");
+    }
+  }
   const adapter = {
     exists: async (path: string) => files.has(path),
+    list: async (path: string) => {
+      ops.push(`list ${path}`);
+      const prefix = `${path}/`;
+      const listedFiles: string[] = [];
+      const listedFolders: string[] = [];
+      for (const file of files.keys()) {
+        const child = file.slice(prefix.length);
+        if (file.startsWith(prefix) && !child.includes("/")) {
+          listedFiles.push(file);
+        }
+      }
+      for (const folder of folders) {
+        const child = folder.slice(prefix.length);
+        if (folder.startsWith(prefix) && !child.includes("/")) {
+          listedFolders.push(folder);
+        }
+      }
+
+      return { files: listedFiles, folders: listedFolders };
+    },
     remove: async (path: string) => {
       ops.push(`remove ${path}`);
       files.delete(path);
+    },
+    rmdir: async (path: string, recursive: boolean) => {
+      ops.push(`rmdir ${path} ${recursive}`);
+      folders.delete(path);
     },
     trashSystem: async (path: string) => {
       ops.push(`trashSystem ${path}`);
@@ -314,7 +353,7 @@ function fakeDeleteAdapter(
       files.delete(path);
     },
   };
-  return { adapter: adapter as unknown as DataAdapter, files, ops };
+  return { adapter: adapter as unknown as DataAdapter, files, folders, ops };
 }
 
 test("createObsidianLocalWriter: deleteFile moves the file to system trash, never hard removing it", async () => {
@@ -335,6 +374,44 @@ test("createObsidianLocalWriter: deleteFile falls back to local trash when syste
 
   assert.equal(files.has("a.md"), false);
   assert.deepEqual(ops, ["trashSystem a.md", "trashLocal a.md"]);
+});
+
+test("createObsidianLocalWriter: deleteFile removes empty parent folders", async () => {
+  const { adapter, folders, ops } = fakeDeleteAdapter(true, {
+    "projects/archive/a.md": "bye",
+  });
+  const writer = createObsidianLocalWriter(adapter);
+
+  await writer.deleteFile("projects/archive/a.md");
+
+  assert.equal(folders.has("projects/archive"), false);
+  assert.equal(folders.has("projects"), false);
+  assert.deepEqual(ops, [
+    "trashSystem projects/archive/a.md",
+    "list projects/archive",
+    "rmdir projects/archive false",
+    "list projects",
+    "rmdir projects false",
+  ]);
+});
+
+test("createObsidianLocalWriter: deleteFile keeps the first parent that still has content", async () => {
+  const { adapter, folders, ops } = fakeDeleteAdapter(true, {
+    "projects/archive/a.md": "bye",
+    "projects/keep.md": "keep",
+  });
+  const writer = createObsidianLocalWriter(adapter);
+
+  await writer.deleteFile("projects/archive/a.md");
+
+  assert.equal(folders.has("projects/archive"), false);
+  assert.equal(folders.has("projects"), true);
+  assert.deepEqual(ops, [
+    "trashSystem projects/archive/a.md",
+    "list projects/archive",
+    "rmdir projects/archive false",
+    "list projects",
+  ]);
 });
 
 test("createObsidianLocalWriter: deleteFile of a missing file is a no-op", async () => {
