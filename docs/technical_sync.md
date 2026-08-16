@@ -96,14 +96,16 @@ correctness argument rests on.
 | `LOCAL_QUIET_MS`   | 5s     | Just past Obsidian's own ~2s autosave debounce                    |
 | `LOCAL_MAX_WAIT_MS`| 30s    | An unbroken hour of typing never goes quiet, so it needs a ceiling|
 | `FOCUS_MIN_GAP_MS` | 60s    | Without a floor, alt tabbing would be a sync trigger              |
-| `POLL_INTERVAL_MS` | 5m     | Conservative, since every poll is currently a full pass           |
+| `POLL_INTERVAL_MS` | 1m     | A matching manifest ETag stops the pass before the vault walk      |
+| `RECONCILE_INTERVAL_MS` | 30m | Bounds how long the watcher and manifest probe are trusted      |
 | `RACE_RETRY_MS`    | 10s    | Nothing went wrong, so nothing to back off from                   |
 | `BACKOFF_BASE_MS`  | 2m     | The first retry is the one most likely to fail the same way       |
 | `BACKOFF_MAX_MS`   | 30m    | Long enough to stop hammering, short enough to catch up    |
 
-Five minutes is the conservative opening value for polling, and it is meant to come down. Every
-poll is a full pass today; once a pass can rule itself out with a single HEAD on the manifest, the
-interval can shorten without costing anything.
+Each poll starts with a HEAD on the manifest. When its ETag matches the version recorded after the
+last completed pass and no local vault event is pending, the pass stops before reading the manifest
+body or walking the vault. A complete reconcile still runs every thirty minutes and ignores that
+probe, because neither a provider response nor a filesystem watcher should be trusted forever.
 
 The order the rules are checked in is the priority order. A failed pass is its own reason to run
 again, ahead of everything and regardless of focus: starting a pass clears the pending local work it

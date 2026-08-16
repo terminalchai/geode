@@ -15,6 +15,7 @@ export const DEFAULT_STATE: State = {
   failures: 0,
   focusedAt: 0,
   lastEventAt: 0,
+  lastFullPassAt: 0,
   lastPassAt: 0,
   pendingSince: 0,
   retryAfter: 0,
@@ -39,9 +40,13 @@ export const LOCAL_QUIET_MS = 5_000;
 // should inherit.
 export const PAUSE_KEY = "geode-sync-paused";
 
-// POLL_INTERVAL_MS is how often a focused window polls for remote changes; conservative since
-// every poll is currently a full pass.
-export const POLL_INTERVAL_MS = 300_000;
+// POLL_INTERVAL_MS is how often a focused window probes for remote changes. A probe transfers no
+// body and stops before the vault walk when the manifest has not changed.
+export const POLL_INTERVAL_MS = 60_000;
+
+// RECONCILE_INTERVAL_MS bounds how long the manifest probe and vault watcher may be trusted before
+// a complete pass checks both sides from scratch.
+export const RECONCILE_INTERVAL_MS = 1_800_000;
 
 // RACE_RETRY_MS is the wait after losing the manifest compare and swap; nothing went wrong, so
 // there's nothing to back off from.
@@ -56,7 +61,7 @@ export type Due = { due: false } | { due: true; trigger: Trigger };
 
 // PassResult is how a finished pass bears on the next one: ok clears the slate, raced retries
 // without counting as failure, retry backs off, stop halts automatic passes until noteResumed.
-export type PassResult = "ok" | "raced" | "retry" | "stop";
+export type PassResult = "idle" | "ok" | "raced" | "retry" | "stop";
 
 // Readiness is everything outside the scheduler that decides whether automatic sync may run,
 // passed in as plain booleans so this module never has to import settings.
@@ -83,6 +88,9 @@ export type State = {
   focusedAt: number;
   // lastEventAt is when the most recent vault change arrived, the clock the quiet period runs off.
   lastEventAt: number;
+  // lastFullPassAt is when a complete pass last succeeded; idle probes do not advance it, so a
+  // watcher or provider that misses a change is never trusted indefinitely.
+  lastFullPassAt: number;
   // lastPassAt is when the last pass finished, zero if none ever has.
   lastPassAt: number;
   // pendingSince is when the oldest unsynced vault change arrived, zero when there are none, and
@@ -99,7 +107,7 @@ export type State = {
 
 // Trigger names why a pass ran. due() returns the automatic ones; "manual" is the caller's name for
 // a pass someone asked for, which bypasses every rule here, including a halt.
-export type Trigger = "startup" | "local" | "poll" | "focus" | "retry" | "manual";
+export type Trigger = "startup" | "local" | "poll" | "focus" | "reconcile" | "retry" | "manual";
 
 // armed reports whether automatic sync may run on this device, as one testable expression rather
 // than a stack of early returns spread across the plugin class.
@@ -142,6 +150,9 @@ export function due(state: State, now: number): Due {
   if (state.focusedAt === 0) {
     return { due: false };
   }
+  if (now - state.lastFullPassAt >= RECONCILE_INTERVAL_MS) {
+    return { due: true, trigger: "reconcile" };
+  }
   if (returnedFromAway(state)) {
     return { due: true, trigger: "focus" };
   }
@@ -166,8 +177,11 @@ export function noteFocus(state: State, focused: boolean, now: number): State {
 // advances on a failure too, since the poll and focus rules measure from it regardless of outcome.
 export function notePassFinished(state: State, result: PassResult, now: number): State {
   const finished = { ...state, syncing: false, lastPassAt: now };
-  if (result === "ok") {
+  if (result === "idle") {
     return { ...finished, failures: 0, retryAfter: 0 };
+  }
+  if (result === "ok") {
+    return { ...finished, failures: 0, lastFullPassAt: now, retryAfter: 0 };
   }
   // Losing the race isn't this device failing, so it resets the streak instead of counting against
   // it.

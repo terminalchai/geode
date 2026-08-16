@@ -18,6 +18,7 @@ import {
   noteVaultChange,
   POLL_INTERVAL_MS,
   RACE_RETRY_MS,
+  RECONCILE_INTERVAL_MS,
   type State,
 } from "./schedule.ts";
 
@@ -28,7 +29,13 @@ const NOW = 10_000_000;
 // idle returns a scheduler state with every automatic rule disarmed, so a test can move exactly
 // one thing and prove which rule answered.
 function idle(over: Partial<State> = {}): State {
-  return { ...DEFAULT_STATE, lastPassAt: NOW, focusedAt: NOW - FOCUS_MIN_GAP_MS, ...over };
+  return {
+    ...DEFAULT_STATE,
+    lastFullPassAt: NOW,
+    lastPassAt: NOW,
+    focusedAt: NOW - FOCUS_MIN_GAP_MS,
+    ...over,
+  };
 }
 
 // pending returns the two fields a vault change sets, for a case that needs local work waiting
@@ -83,6 +90,16 @@ test("due: each rule fires on its own terms, and the order between them holds", 
       name: "a focused window polls once the interval has passed",
       state: idle({ lastPassAt: NOW - POLL_INTERVAL_MS, focusedAt: NOW - POLL_INTERVAL_MS - 1 }),
       want: { due: true, trigger: "poll" },
+    },
+    {
+      name: "a full reconcile runs once its interval has passed",
+      state: idle({ lastFullPassAt: NOW - RECONCILE_INTERVAL_MS }),
+      want: { due: true, trigger: "reconcile" },
+    },
+    {
+      name: "an unfocused window does not reconcile however long it has been",
+      state: idle({ focusedAt: 0, lastFullPassAt: NOW - RECONCILE_INTERVAL_MS }),
+      want: { due: false },
     },
     {
       name: "coming back after a long absence syncs without waiting for the poll",
@@ -187,12 +204,21 @@ test("notePassFinished: a success wipes the slate, a failure counts, a terminal 
   assert.equal(recovered.failures, 0);
   assert.equal(recovered.retryAfter, 0);
   assert.equal(recovered.syncing, false);
+  assert.equal(recovered.lastFullPassAt, 300);
 
   const halted = notePassFinished(failed, "stop", 300);
   assert.equal(halted.stopped, true);
   // A halt is not a slow retry; nothing is waiting, and no amount of time changes the answer.
   assert.equal(halted.retryAfter, 0);
   assert.deepEqual(due(halted, 300 + BACKOFF_MAX_MS * 10), { due: false });
+});
+
+test("notePassFinished: an idle probe advances polling without postponing a full reconcile", () => {
+  const state = idle({ lastFullPassAt: 100 });
+  const finished = notePassFinished(notePassStarted(state), "idle", 300);
+
+  assert.equal(finished.lastPassAt, 300);
+  assert.equal(finished.lastFullPassAt, 100);
 });
 
 test("notePassFinished: the retry delay doubles with each consecutive failure, up to the cap", () => {
@@ -304,7 +330,12 @@ test("noteFocus: losing focus records when, so the absence can be measured on th
 test("a failed push retries on its own, having already cleared the work it was covering", () => {
   // End to end: an edit on an unfocused window pushes and fails, and nothing else is ever going to
   // fire it again, so the retry has to come from the failure itself.
-  let state = { ...DEFAULT_STATE, lastPassAt: NOW - POLL_INTERVAL_MS, focusedAt: 0 };
+  let state = {
+    ...DEFAULT_STATE,
+    lastFullPassAt: NOW,
+    lastPassAt: NOW - POLL_INTERVAL_MS,
+    focusedAt: 0,
+  };
   state = noteVaultChange(state, NOW);
 
   const at = NOW + LOCAL_QUIET_MS;
@@ -320,7 +351,12 @@ test("a failed push retries on its own, having already cleared the work it was c
 test("a burst of edits collapses into one pass, and the vault then goes quiet", () => {
   // The scenario the quiet period exists for: forty keystrokes' worth of vault events a hundred
   // milliseconds apart, which must produce exactly one pass rather than forty.
-  let state = { ...DEFAULT_STATE, lastPassAt: NOW, focusedAt: NOW - FOCUS_MIN_GAP_MS };
+  let state = {
+    ...DEFAULT_STATE,
+    lastFullPassAt: NOW,
+    lastPassAt: NOW,
+    focusedAt: NOW - FOCUS_MIN_GAP_MS,
+  };
   let at = NOW;
   let passes = 0;
   for (let i = 0; i < 40; i++) {

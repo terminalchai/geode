@@ -48,6 +48,8 @@ import { obsidianTransport } from "./storage/obsidian";
 import { createS3Client, probeConditionalWrites } from "./storage/storage";
 import type { MassChange } from "./sync/guard";
 import { GeodeMassChangeModal } from "./sync/modal";
+import { MANIFEST_KEY } from "./sync/plan";
+import { manifestUnchanged, shouldProbe } from "./sync/probe";
 import { type SyncFault, syncOnce } from "./sync/sync";
 import {
   createObsidianLocalWriter,
@@ -82,6 +84,10 @@ type AppWithSetting = App & {
 // PassOutcome pairs what the scheduler needs from a pass with what everything watching one needs,
 // since neither answer contains the other: "stop" is not a message, and a message is not a policy.
 type PassOutcome = { pass: Pass; result: PassResult };
+
+// ManifestVersion is the remote version recorded after a completed pass, or the explicit answer
+// that no trustworthy version is available to probe against yet.
+type ManifestVersion = { known: false } | { known: true; etag: string };
 
 // StateRead is what reading state.json found: this bucket has synced before, it has not, or the
 // file could not be read at all, which is a different answer from "it has not".
@@ -165,6 +171,9 @@ export default class GeodePlugin extends Plugin {
   // once per session before trusting the compare and swap. Reset on save, so a new provider
   // re-verifies.
   private conditionalWritesVerified = false;
+  // manifestVersion lets an automatic pass rule out remote work with a HEAD. It is session local:
+  // startup performs a complete pass before trusting a remote version.
+  private manifestVersion: ManifestVersion = { known: false };
   // toaster owns everything geode says out loud, including the one notice that waits to be
   // dismissed: a halt still on screen after the halt cleared is a lie.
   private toaster: Toaster = createToaster();
@@ -499,6 +508,7 @@ export default class GeodePlugin extends Plugin {
     if (trigger === "manual") {
       this.schedule = noteResumed(this.schedule);
     }
+    const probe = shouldProbe(trigger, this.schedule.pendingSince !== 0);
     this.schedule = notePassStarted(this.schedule);
     this.setStatus("syncing");
     let outcome: PassOutcome = {
@@ -506,7 +516,7 @@ export default class GeodePlugin extends Plugin {
       result: "retry",
     };
     try {
-      outcome = await this.runSync(dir, trigger, confirmed);
+      outcome = await this.runSync(dir, trigger, confirmed, probe);
     } catch (err) {
       let message = "unexpected error";
       if (err instanceof Error) {
@@ -543,6 +553,7 @@ export default class GeodePlugin extends Plugin {
     dir: string,
     trigger: Trigger,
     confirmed: MassChange | null,
+    probe: boolean,
   ): Promise<PassOutcome> {
     const secretAccessKey = this.app.secretStorage.getSecret(this.settings.secretId);
     if (secretAccessKey === null || secretAccessKey === "") {
@@ -563,6 +574,20 @@ export default class GeodePlugin extends Plugin {
       }
       this.conditionalWritesVerified = true;
       this.logger.info("sync: conditional write support verified");
+    }
+
+    if (
+      probe &&
+      this.manifestVersion.known &&
+      (await manifestUnchanged(storage, this.manifestVersion.etag))
+    ) {
+      this.rememberSynced(Date.now());
+      this.setStatus(this.restingKind());
+
+      return {
+        pass: { ...DEFAULT_PASS, ok: true },
+        result: "idle",
+      };
     }
 
     const stateStore = createObsidianStore(
@@ -620,6 +645,12 @@ export default class GeodePlugin extends Plugin {
     }
 
     await stateStore.write(outcome.snapshot);
+    const manifestHead = await storage.headObject(MANIFEST_KEY);
+    if (manifestHead.ok && manifestHead.etag !== null) {
+      this.manifestVersion = { known: true, etag: manifestHead.etag };
+    } else {
+      this.manifestVersion = { known: false };
+    }
     this.syncedBefore = true;
     // A pass that applied nothing still counts: it proves the vault matches the bucket, which is
     // the whole of what "last synced" is asked to answer.
@@ -699,6 +730,7 @@ export default class GeodePlugin extends Plugin {
     // A settings change may point at a different provider, so the next sync must re-verify
     // conditional write support rather than trust the last provider's result.
     this.conditionalWritesVerified = false;
+    this.manifestVersion = { known: false };
     // Saving settings is the one action most likely to have fixed whatever a halt was about, and
     // it may also have repointed the vault at a bucket it has never synced.
     this.schedule = noteResumed(this.schedule);
